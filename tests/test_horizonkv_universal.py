@@ -12,10 +12,13 @@ Covers:
      MLX GQA model (zero downloads!).
   3. `hkv wrap` environment setup (`PYTHONPATH` + `HKV_BOLT_ON=1`), `hkv tf` command builder,
      `hkv info` CLI smoke test, and `sitecustomize` zero-code bolt-on subprocess verification.
+  4. `copy.deepcopy()` of a Qwen4 cache (what `mlx_lm.server` does to continue a stored chat):
+     both copies continue independently, on NVMe (APFS clone and plain copy) and in RAM.
 """
 
 from __future__ import annotations
 
+import copy
 import os
 import subprocess
 import sys
@@ -549,3 +552,62 @@ def test_persistent_nvme_sessions_mla_and_qwen4(tmp_path: Path):
         assert k_read.shape == (1, 2, 8, 32)
     finally:
         close_cache(q_re)
+
+
+@pytest.mark.parametrize("mode", ["nvme", "nvme_no_clonefile", "ram"])
+def test_qwen4_cache_deepcopy_is_independent(tmp_path: Path, monkeypatch, mode: str):
+    """`mlx_lm.server` deep-copies a stored cache to continue a chat; both copies must stay intact."""
+    from palimpsest.mlx_x0 import qwen4_hkv
+
+    if mode == "nvme_no_clonefile":  # Linux or a non-APFS disk
+        monkeypatch.setattr(qwen4_hkv.ctypes, "CDLL", lambda _: object())
+
+    rng = np.random.default_rng(11)
+
+    def add(cache, n_blocks: int) -> None:
+        n = 4 * n_blocks
+        k, v = (mx.array(rng.standard_normal((1, 2, n, 32)).astype(np.float32), dtype=mx.bfloat16) for _ in range(2))
+        cache.append_blocks(k, v, mx.array(rng.standard_normal((1, n_blocks, 16)).astype(np.float32)))
+        cache.offset += n
+        cache.update_hot(k, v, cache.offset)
+
+    def contents(cache) -> list[np.ndarray]:
+        k, v = cache.read_kv_blocks(np.arange(cache.n_blocks))
+        arrays = [np.array(x.astype(mx.float32)) for x in (k, v, cache.hot_k, cache.hot_v)]
+        return arrays + [cache.read_idx_range(0, cache.n_blocks)["bk"].copy()]
+
+    def same(a: list[np.ndarray], b: list[np.ndarray]) -> bool:
+        return all(np.array_equal(x, y) for x, y in zip(a, b, strict=True))
+
+    disk_path = None if mode == "ram" else tmp_path / "L00"
+    first = qwen4_hkv.HorizonQwen4LayerCache(
+        n_kv_heads=2, head_dim=32, idx_dim=16, compress_ratio=4, disk_path=disk_path, hot_window=16,
+    )
+    add(first, 8)
+    stored = contents(first)
+
+    second = copy.deepcopy(first)
+    assert (second.offset, second.n_blocks) == (32, 8)
+    assert same(contents(second), stored)
+
+    # Continue both with different tokens: neither may overwrite the other's blocks.
+    add(second, 3)
+    second_contents = contents(second)
+    assert same(contents(first), stored)
+    add(first, 3)
+    assert same(contents(second), second_contents)
+    assert not same(contents(first), second_contents)
+
+    # A long chat is a copy of a copy of ...: every turn must still work, and clean up after itself.
+    chat = second
+    for _ in range(40):
+        chat = copy.deepcopy(chat)
+    assert same(contents(chat), second_contents)
+
+    chat.close()
+    second.close()
+    assert contents(first)[0].shape == (1, 2, 44, 32)
+    if disk_path is not None:
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["L00.idx", "L00.kv"]
+    first.close()
+    assert list(tmp_path.iterdir()) == []

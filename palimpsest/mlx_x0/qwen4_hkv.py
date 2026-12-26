@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import concurrent.futures
 import copy
+import ctypes
 import fcntl
 import math
 import os
 import resource
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -61,6 +63,35 @@ def _enable_nocache(fd: int) -> None:
         fcntl.fcntl(fd, _F_NOCACHE, 1)
     except Exception:
         pass
+
+
+def _clone_block_file(src: Path, dst: Path, size: int, chunk: int = 16 << 20) -> int:
+    """Copy the first `size` bytes of `src` into the new file `dst`; returns an open O_RDWR fd for `dst`.
+
+    Uses an APFS copy-on-write clone where available (instant, no extra SSD writes), else a chunked copy.
+    """
+    try:
+        cloned = ctypes.CDLL(None).clonefile(os.fsencode(src), os.fsencode(dst), 0) == 0
+    except AttributeError:  # not macOS
+        cloned = False
+    dst_fd = os.open(str(dst), os.O_RDWR if cloned else os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    _enable_nocache(dst_fd)
+    if cloned:
+        return dst_fd
+    try:
+        with open(src, "rb", buffering=0) as f:
+            _enable_nocache(f.fileno())
+            done = 0
+            while done < size:
+                buf = f.read(min(chunk, size - done))
+                if not buf:
+                    raise EOFError(f"Unexpected EOF copying {src} at offset {done} of {size}")
+                done += os.pwrite(dst_fd, buf, done)
+                f.seek(done)
+    except BaseException:
+        os.close(dst_fd)
+        raise
+    return dst_fd
 
 
 class HorizonQwen4LayerCache:
@@ -195,6 +226,31 @@ class HorizonQwen4LayerCache:
         ns._dec_max_pos = -1
         ns._dec_age = 0
         return ns
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "HorizonQwen4LayerCache":
+        """Independent copy with its own L4 storage, so mlx_lm's LRUPromptCache can continue a stored cache.
+
+        The GPU arrays are shared: they are only ever rebound, never written in place.
+        """
+        clone = self.snapshot()
+        memo[id(self)] = clone
+        if not self.is_disk:
+            if self._ram_kv is not None:
+                clone._ram_kv = self._ram_kv.copy()
+                clone._ram_idx = self._ram_idx.copy()
+            return clone
+
+        # Name copies after the original, so a long chat (a copy of a copy of ...) keeps a short file name.
+        base = self.disk_path.name.split("_fork_")[0]
+        clone.disk_path = self.disk_path.with_name(f"{base}_fork_{uuid.uuid4().hex[:8]}")
+        clone._kv_file = Path(f"{clone.disk_path}.kv")
+        clone._idx_file = Path(f"{clone.disk_path}.idx")
+        clone._kv_fd = clone._idx_fd = -1
+        clone._owns_fds = True
+        clone._unlink_on_close = True  # scratch files, also when the original is a saved session
+        clone._kv_fd = _clone_block_file(self._kv_file, clone._kv_file, self.n_blocks * self._kv_bytes)
+        clone._idx_fd = _clone_block_file(self._idx_file, clone._idx_file, self.n_blocks * self._idx_bytes)
+        return clone
 
     def gpu_kv_bytes(self) -> int:
         """Exact permanent GPU VRAM bytes held by this layer's KV cache."""
